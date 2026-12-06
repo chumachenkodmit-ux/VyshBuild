@@ -1,0 +1,47 @@
+name: vyshbuild
+
+services:
+  file-storing:
+    build:
+      context: ./src/FileStoringService
+    environment:
+      Storage__DataDirectory: /data
+    volumes:
+      - storing-data:/data
+    ports:
+      - "5001:8080"   # наружу только для отладки/демонстрации; клиенты ходят через gateway
+    restart: unless-stopped
+
+  file-analysis:
+    build:
+      context: ./src/FileAnalysisService
+    environment:
+      Analysis__DataDirectory: /data
+      Analysis__FileStoringUrl: http://file-storing:8080/
+      Analysis__FileStoringTimeoutSeconds: 15
+    volumes:
+      - analysis-data:/data
+    ports:
+      - "5002:8080"
+    depends_on:
+      - file-storing
+    restart: unless-stopped
+
+  api-gateway:
+    build:
+      context: ./src/ApiGateway
+    environment:
+      Services__FileStoringUrl: http://file-storing:8080/
+      Services__FileAnalysisUrl: http://file-analysis:8080/
+      Services__FileStoringTimeoutSeconds: 30
+      Services__FileAnalysisTimeoutSeconds: 60
+    ports:
+      - "8000:8080"
+    depends_on:
+      - file-storing
+      - file-analysis
+    restart: unless-stopped
+
+volumes:
+  storing-data:
+  analysis-data:
