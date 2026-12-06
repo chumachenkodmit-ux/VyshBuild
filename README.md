@@ -1,58 +1,26 @@
-# ВышBuild — проверка сдач домашних работ «на сборку»
+# ВышBuild
 
-> «Если зелёное — можно спать»
+ДЗ №3 по КПО: микросервисная система для проверки сдач домашек «на сборку».
 
-Домашнее задание №3 по курсу «Конструирование программного обеспечения»: микросервисная серверная часть
-с синхронным межсервисным взаимодействием.
+Чумаченко Дмитрий, БПИ257
 
-**Автор:** Чумаченко Дмитрий Олегович, БПИ257
+Студент отправляет работу (имя, задание, файл), система сохраняет файл, сразу проверяет его и сохраняет отчёт. Преподаватель может посмотреть сводку по заданию: у кого собралось, у кого нет и почему.
 
-Студент загружает работу (кто сдаёт, задание, файл). Система сохраняет файл, сразу синхронно прогоняет
-эвристическую проверку «похоже ли это на собираемый проект» и сохраняет build report. Преподаватель
-получает сводку по заданию: у кого зелёный билд, у кого красный и почему.
+Написано на C# (ASP.NET Core 8), база у каждого сервиса своя (SQLite через EF Core), Swagger через Swashbuckle, всё поднимается через Docker Compose.
 
-**Стек:** C# / ASP.NET Core 8, EF Core + SQLite (у каждого сервиса своя база), Swashbuckle (Swagger),
-Docker Compose.
-
----
-
-## Содержание
-
-1. [Быстрый старт](#быстрый-старт)
-2. [Архитектура и разделение ответственности](#архитектура-и-разделение-ответственности)
-3. [API](#api)
-4. [Сценарий сдачи end-to-end](#сценарий-сдачи-end-to-end)
-5. [Что происходит, если Store или Analyze недоступен](#что-происходит-если-store-или-analyze-недоступен)
-6. [Алгоритм «проверки на сборку»](#алгоритм-проверки-на-сборку)
-7. [Хранение данных](#хранение-данных)
-8. [Postman и Swagger](#postman-и-swagger)
-9. [Структура репозитория](#структура-репозитория)
-
----
-
-## Быстрый старт
-
-Нужен только Docker (Docker Desktop на macOS/Windows).
+## Запуск
 
 ```bash
 docker compose up --build
 ```
 
-После запуска:
+После этого:
 
-| Что | Адрес |
-|---|---|
-| **API Gateway + Swagger UI** (единая точка входа) | http://localhost:8000/swagger |
-| File Storing Service, Swagger (для отладки) | http://localhost:5001/swagger |
-| File Analysis Service, Swagger (для отладки) | http://localhost:5002/swagger |
+- http://localhost:8000/swagger — API Gateway, через него работают все запросы
+- http://localhost:5001/swagger — File Storing Service (для отладки)
+- http://localhost:5002/swagger — File Analysis Service (для отладки)
 
-Проверить, что всё поднялось:
-
-```bash
-curl http://localhost:8000/api/health
-```
-
-Сдать работу и сразу получить отчёт:
+Пример сдачи через curl:
 
 ```bash
 curl -X POST http://localhost:8000/api/submissions \
@@ -67,14 +35,7 @@ curl -X POST http://localhost:8000/api/submissions \
 curl http://localhost:8000/api/assignments/hw3/reports
 ```
 
-Полная демонстрация (нормальный сценарий + падение каждого сервиса): `./scripts/demo.sh`.
-
-Автоматическая проверка всех сценариев без Docker (сборка, запуск сервисов, 47 проверок, включая падения
-Store и Analyze): `bash scripts/check.command` — итог и подробности пишутся в `check-log.txt`.
-
-Остановить и удалить данные: `docker compose down -v`.
-
-### Запуск без Docker (для разработки)
+Можно запустить и без докера, каждый сервис отдельно:
 
 ```bash
 dotnet run --project src/FileStoringService --urls http://localhost:5001
@@ -82,130 +43,51 @@ dotnet run --project src/FileAnalysisService --urls http://localhost:5002
 dotnet run --project src/ApiGateway --urls http://localhost:8000
 ```
 
-Адреса сервисов по умолчанию уже прописаны в `appsettings.json` под такой запуск. Проекты нацелены на .NET 8,
-но благодаря `RollForward=Major` запускаются и на более новом runtime (например, .NET 10).
+Ещё есть два скрипта:
 
----
+- `scripts/demo.sh` — прогоняет основной сценарий через docker и по очереди останавливает сервисы, чтобы показать обработку ошибок
+- `scripts/check.command` — собирает проект без докера, поднимает сервисы и прогоняет все сценарии (результат пишется в `check-log.txt`)
 
-## Архитектура и разделение ответственности
+## Архитектура
 
-```
-                    ┌──────────────────────────────┐
-  Клиент            │         API Gateway          │
-  (студент,  ─────► │  :8000  /api/...             │
-  преподаватель,    │  маршрутизация, оркестрация  │
-  Postman, Swagger) │  «сохранить → проверить»,    │
-                    │  обработка падений сервисов  │
-                    └───────┬──────────────┬───────┘
-                   HTTP/JSON│              │HTTP/JSON
-                  (sync)    │              │(sync)
-                            ▼              ▼
-          ┌─────────────────────┐   ┌──────────────────────────┐
-          │ File Storing Service│◄──│ File Analysis (Build)    │
-          │ :5001               │   │ Service :5002            │
-          │ файлы + метаданные  │   │ эвристика «на сборку»,   │
-          │ сдачи               │   │ отчёты, сводки           │
-          ├─────────────────────┤   ├──────────────────────────┤
-          │ volume storing-data │   │ volume analysis-data     │
-          │ files/*.bin         │   │ reports.db (SQLite)      │
-          │ storage.db (SQLite) │   │                          │
-          └─────────────────────┘   └──────────────────────────┘
-```
+Три сервиса:
 
-### Как разрезаны ответственности Store / Analyze / Gateway
+**File Storing Service** — только хранит файлы. Принимает файл вместе с данными о сдаче (кто сдал, какое задание), кладёт файл на диск, а в базу пишет имя файла, размер, SHA-256 и время загрузки. Отдаёт метаданные и сам файл. Про проверки ничего не знает.
 
-| Сервис | Отвечает за | Не делает |
-|---|---|---|
-| **File Storing Service** (Store) | Приём файла, сохранение на диск, учёт сдачи (кто, когда, по какому заданию, имя файла, размер, SHA-256), выдача метаданных и содержимого. `submissionId` = идентификатор сохранённого файла. | Ничего не знает о проверках и отчётах. |
-| **File Analysis Service** (Analyze / Build Service) | Забирает файл из Store по `submissionId`, прогоняет эвристику «на сборку», хранит build report, отдаёт отчёты и сводку по заданию. | Не принимает файлы от клиентов и не хранит их. |
-| **API Gateway** | Единственная точка входа для клиентов. Маршрутизирует запросы, оркестрирует сценарий «сохранить → проверить», склеивает данные двух сервисов (карточка сдачи, сводка с непроверенными сдачами), превращает любые сбои в понятные ответы. | Не хранит данных — у него нет базы. |
+**File Analysis Service** — проверяет работы. Получает id сдачи, сам скачивает файл из Storing, проверяет его и сохраняет отчёт в свою базу. Также отдаёт отчёты и сводку по заданию.
 
-Почему так:
+**API Gateway** — единственная точка входа для клиента. Принимает запросы, вызывает нужные сервисы и при сдаче работы сначала сохраняет файл, потом запускает проверку. Своей базы у него нет. Если какой-то сервис не отвечает, gateway возвращает нормальную ошибку с текстом.
 
-- **У каждого сервиса своя база** (два отдельных SQLite-файла в разных volume). Общей БД нет, сервисы
-  общаются только по HTTP — это не «микросервисы ради галочки».
-- **Метаданные сдачи живут в Store вместе с файлом.** Сдача — это «кто, когда, по какому заданию, ссылка
-  на файл», то есть метаданные артефакта. Храня их рядом с файлом, мы исключаем ситуацию «файл есть, а
-  записи о сдаче нет» и наоборот. Store при этом не содержит бизнес-логики — только хранение и выдачу.
-- **Analyze сам забирает файл из Store** по `submissionId`, а не получает байты от gateway: gateway не
-  гоняет файл дважды, а сервис анализа можно вызвать повторно для уже сохранённой сдачи.
-- **Analyze хранит копию «кто/задание» в отчёте**, чтобы сводка по заданию строилась одним запросом к
-  своей базе без N вызовов в Store.
+Почему я сделал именно так:
 
----
+- Данные о сдаче хранятся в Storing вместе с файлом, потому что это по сути метаданные файла. Так не получится ситуации, когда файл есть, а записи о сдаче нет.
+- Analysis сам забирает файл по id, а не получает его от gateway. Так файл не гоняется по сети лишний раз, и проверку можно перезапустить для уже сохранённой сдачи.
+- В отчёте Analysis дублирует имя студента и задание, чтобы сводку можно было собрать одним запросом к своей базе.
+- Общей базы нет, сервисы общаются только по HTTP.
 
 ## API
 
-Клиенты ходят **только в gateway** (`http://localhost:8000`). Все ответы — JSON.
+Всё, что нужно клиенту, идёт через gateway (порт 8000):
 
-| Метод | Путь | Что делает |
+| Метод | Путь | Описание |
 |---|---|---|
-| `POST` | `/api/submissions` | Сдать работу (multipart: `studentName`, `assignmentId`, `file`). Сохраняет файл и синхронно проверяет. **201** + сдача и build report. |
-| `GET` | `/api/submissions?assignmentId=hw3` | Список сдач (опционально по заданию). |
-| `GET` | `/api/submissions/{submissionId}` | Карточка сдачи: метаданные + отчёт (если анализ недоступен — метаданные всё равно вернутся, причина в `reportError`). |
-| `GET` | `/api/submissions/{submissionId}/report` | Build report сдачи. |
-| `POST` | `/api/submissions/{submissionId}/analyze` | Повторно проверить сохранённую сдачу (например, после падения анализа). |
-| `GET` | `/api/submissions/{submissionId}/file` | Скачать исходный файл. |
-| `GET` | `/api/assignments/{assignmentId}/reports` | **Сводка для преподавателя**: сколько зелёных/красных, `successRate`, список отчётов, сдачи без отчёта (`notAnalyzed`). |
-| `GET` | `/api/reports/{reportId}` | Отчёт по идентификатору. |
-| `GET` | `/api/health` | Кто из сервисов жив (200 — все, 503 — `degraded`). |
+| POST | `/api/submissions` | сдать работу (form-data: `studentName`, `assignmentId`, `file`) |
+| GET | `/api/submissions?assignmentId=hw3` | список сдач |
+| GET | `/api/submissions/{id}` | сдача + отчёт |
+| GET | `/api/submissions/{id}/report` | отчёт по сдаче |
+| POST | `/api/submissions/{id}/analyze` | перезапустить проверку |
+| GET | `/api/submissions/{id}/file` | скачать файл |
+| GET | `/api/assignments/{assignmentId}/reports` | сводка по заданию для преподавателя |
+| GET | `/api/reports/{reportId}` | отчёт по id |
+| GET | `/api/health` | какие сервисы сейчас доступны |
 
-Внутренние API (для межсервисного взаимодействия и отладки):
+Внутренние эндпоинты:
 
-| Сервис | Метод и путь | Что делает |
-|---|---|---|
-| Store | `POST /files` | Сохранить файл + метаданные (multipart). |
-| Store | `GET /files?assignmentId=` | Список файлов. |
-| Store | `GET /files/{id}` | Метаданные. |
-| Store | `GET /files/{id}/content` | Содержимое. |
-| Analyze | `POST /reports` `{ "submissionId": "..." }` | Проанализировать сдачу, сохранить отчёт (201 — новый, 200 — пересчитан). |
-| Analyze | `GET /reports/{reportId}` | Отчёт. |
-| Analyze | `GET /reports/by-submission/{submissionId}` | Отчёт по сдаче. |
-| Analyze | `GET /assignments/{assignmentId}/reports` | Сводка по заданию. |
-| оба | `GET /health` | Проверка живости. |
+- Storing: `POST /files`, `GET /files`, `GET /files/{id}`, `GET /files/{id}/content`
+- Analysis: `POST /reports` (тело `{"submissionId": "..."}`), `GET /reports/{id}`, `GET /reports/by-submission/{id}`, `GET /assignments/{id}/reports`
+- у обоих есть `GET /health`
 
-### Пример ответа на сдачу
-
-```json
-{
-  "submission": {
-    "submissionId": "0f8f6a43-...",
-    "studentName": "Иванов Иван",
-    "assignmentId": "hw3",
-    "fileName": "good-csharp.zip",
-    "sizeBytes": 771,
-    "sha256": "5c1e...",
-    "submittedAt": "2026-12-06T18:00:00Z"
-  },
-  "report": {
-    "reportId": "a1b2...",
-    "submissionId": "0f8f6a43-...",
-    "status": "Passed",
-    "success": true,
-    "projectType": "C# (.NET)",
-    "sourceFileCount": 1,
-    "summary": "Зелёный билд: C# (.NET), исходников — 1, все проверки пройдены.",
-    "checks": [
-      { "name": "file_not_empty",  "status": "Passed", "message": "Размер файла: 771 Б." },
-      { "name": "file_format",     "status": "Passed", "message": "Zip-архив открыт: файлов — 3, ..." },
-      { "name": "sources_present", "status": "Passed", "message": "Тип проекта: C# (.NET); файлов исходников: 1." },
-      { "name": "build_manifest",  "status": "Passed", "message": "Файл(ы) сборки на месте и корректны: HelloBuild/HelloBuild.csproj." },
-      { "name": "entry_point",     "status": "Passed", "message": "Точка входа: HelloBuild/Program.cs (метод Main)." },
-      { "name": "syntax_brackets", "status": "Passed", "message": "Скобки, строки и комментарии сбалансированы (проверено файлов: 1)." },
-      { "name": "encoding",        "status": "Passed", "message": "Все исходники — текст в UTF-8." },
-      { "name": "readme",          "status": "Passed", "message": "README найден: HelloBuild/README.md." },
-      { "name": "no_build_junk",   "status": "Passed", "message": "Лишних артефактов (bin/obj, node_modules, .idea, .DS_Store...) нет." }
-    ],
-    "analyzedAt": "2026-12-06T18:00:00Z",
-    "durationMs": 3,
-    "analysisRuns": 1
-  }
-}
-```
-
-### Формат ошибок
-
-Любая ошибка — JSON с машинным кодом, человеческим текстом и именем сервиса-виновника:
+Ошибки всегда приходят в JSON, например:
 
 ```json
 {
@@ -215,190 +97,98 @@ dotnet run --project src/ApiGateway --urls http://localhost:8000
 }
 ```
 
-Ошибки валидации (нет файла, пустое имя) — стандартный `ValidationProblemDetails` ASP.NET Core с кодом 400.
+## Как проходит сдача
 
----
+1. Клиент отправляет `POST /api/submissions` в gateway.
+2. Gateway пересылает файл и поля в Storing (`POST /files`).
+3. Storing сохраняет файл и запись в базе и возвращает метаданные. id файла — это и есть id сдачи.
+4. Gateway вызывает Analysis (`POST /reports` с id сдачи).
+5. Analysis запрашивает у Storing метаданные (`GET /files/{id}`) и сам файл (`GET /files/{id}/content`).
+6. Analysis проверяет файл, сохраняет отчёт и возвращает его gateway.
+7. Gateway отвечает клиенту `201` с данными сдачи и отчётом.
 
-## Сценарий сдачи end-to-end
+Для сводки (`GET /api/assignments/{id}/reports`) gateway берёт отчёты из Analysis и список сдач из Storing. Сдачи, по которым отчёта нет, показываются отдельно в поле `notAnalyzed`.
 
-```mermaid
-sequenceDiagram
-    actor S as Студент
-    participant G as API Gateway
-    participant ST as File Storing Service
-    participant A as File Analysis Service
+## Если сервис недоступен
 
-    S->>G: POST /api/submissions (studentName, assignmentId, file)
-    G->>ST: POST /files (multipart: те же поля + файл)
-    ST->>ST: файл → диск, SHA-256, запись в storage.db
-    ST-->>G: 201 { id, studentName, assignmentId, fileName, ... }
-    G->>A: POST /reports { submissionId }
-    A->>ST: GET /files/{id}
-    ST-->>A: метаданные
-    A->>ST: GET /files/{id}/content
-    ST-->>A: байты файла
-    A->>A: эвристика «на сборку», отчёт → reports.db
-    A-->>G: 201 build report
-    G-->>S: 201 { submission, report }
-```
+У всех запросов между сервисами стоит таймаут. Ошибки сети ловятся в базовом клиенте gateway (`DownstreamClientBase`), а middleware превращает их в понятный ответ.
 
-Пошагово:
+- **Storing недоступен.** При сдаче клиент получает `503 file_storing_unavailable`, ничего не сохраняется, можно просто повторить позже.
+- **Analysis недоступен.** Файл к этому моменту уже сохранён. Клиент получает `503`, в ответе есть `submissionId` и `retryUrl`, по которому можно потом запустить проверку (`POST /api/submissions/{id}/analyze`). Сдача не теряется.
+- **Storing упал между сохранением и проверкой.** Analysis не может скачать файл и возвращает `503`, gateway передаёт это клиенту вместе с id сдачи.
+- **Таймаут** — `504`, внутренняя ошибка сервиса — `502`.
+- Если открыть сдачу, когда Analysis лежит, данные о сдаче всё равно вернутся, а в `reportError` будет причина.
+- Если открыть сводку, когда лежит Storing, отчёты вернутся с предупреждением в `warning`.
+- `GET /api/health` показывает, какой сервис упал.
 
-1. Клиент отправляет `POST /api/submissions` в gateway: имя студента, идентификатор задания и файл.
-   Gateway валидирует запрос (все поля обязательны, файл до 50 МБ).
-2. Gateway синхронно вызывает **Store**: `POST /files`, пересылая поля и файл как multipart.
-3. Store пишет файл на диск в volume, считает SHA-256, сохраняет запись о сдаче в свою SQLite-базу и
-   возвращает метаданные. Идентификатор файла = `submissionId`.
-4. Gateway синхронно вызывает **Analyze**: `POST /reports` с `submissionId`.
-5. Analyze синхронно вызывает Store: `GET /files/{id}` (метаданные) и `GET /files/{id}/content` (байты).
-6. Analyze прогоняет эвристику, сохраняет build report в свою базу и возвращает его gateway.
-7. Gateway отвечает клиенту `201 Created` с данными сдачи и отчётом; заголовок `Location` указывает на
-   `/api/submissions/{submissionId}`.
-
-Сценарий преподавателя: `GET /api/assignments/{assignmentId}/reports` → gateway берёт сводку отчётов у
-Analyze и список сдач у Store, склеивает их и показывает в том числе сдачи, которые ещё не проверены.
-
----
-
-## Что происходит, если Store или Analyze недоступен
-
-Все межсервисные вызовы идут через `HttpClient` с таймаутом (Store — 30 с, Analyze — 60 с, Analyze → Store —
-15 с). Сетевые ошибки и таймауты перехватываются в базовом клиенте gateway (`DownstreamClientBase`) и
-превращаются в типизированное исключение, а middleware отдаёт клиенту JSON с понятным текстом. «Молчаливого»
-обрыва или пустого 500 не бывает.
-
-| Ситуация | Что получает клиент |
-|---|---|
-| **Store недоступен** при сдаче | `503` `file_storing_unavailable`, `service: "file-storing"`. Ничего не сохранено, анализ не вызывается — можно просто повторить сдачу позже. |
-| **Store не ответил вовремя** | `504` `file_storing_timeout`. |
-| **Analyze недоступен** при сдаче | Файл **уже сохранён**. `503` `file_analysis_unavailable` с телом: `submission` (включая `submissionId`), понятное сообщение и `retryUrl` — `POST /api/submissions/{id}/analyze`. Работа не потеряна. |
-| **Store упал между сохранением и анализом** | Analyze не может забрать файл и сам отвечает `503` `file_storing_unavailable`; gateway пробрасывает это клиенту вместе с `submissionId` и `retryUrl`. |
-| Карточка сдачи, Analyze недоступен | `200`: метаданные из Store, `report: null`, причина в `reportError` (частичная деградация). |
-| Сводка по заданию, Store недоступен | `200`: отчёты из Analyze и предупреждение в `warning`. |
-| Сводка по заданию, Analyze недоступен | `503` `file_analysis_unavailable`. |
-| Сервис вернул внутреннюю ошибку 5xx | `502` с текстом «вернул внутреннюю ошибку». |
-| Состояние системы | `GET /api/health` → `503` `{ "status": "degraded", "services": { "file-analysis": "down", ... } }`. |
-
-Как это показать руками:
+Проверить руками:
 
 ```bash
 docker compose stop file-analysis
 curl -X POST http://localhost:8000/api/submissions \
   -F "studentName=Тест" -F "assignmentId=hw3" -F "file=@test-data/good-python.zip"
-# → 503 + submissionId + retryUrl
+# 503, в ответе submissionId
 
 docker compose start file-analysis
 curl -X POST http://localhost:8000/api/submissions/<submissionId>/analyze
-# → 200 + build report
+# 200, отчёт
 ```
 
-То же самое делает `./scripts/demo.sh`.
+## Алгоритм проверки
 
----
+Настоящей компиляции нет, проверка эвристическая. Я проверяю то, без чего проект точно не соберётся. Каждая проверка даёт `Passed`, `Warning` или `Failed`:
 
-## Алгоритм «проверки на сборку»
+1. **Файл не пустой.** Если 0 байт — сразу `Failed`.
+2. **Формат.** Определяю по первым байтам, а не по расширению. Принимаю zip-архив или один текстовый файл с кодом. Архив должен открываться, в нём не должно быть путей с `..`, и есть ограничения на количество и размер файлов (защита от zip-бомб). Для rar/7z/tar.gz пишу, что нужен zip.
+3. **Есть исходники.** Ищу файлы поддерживаемых языков и определяю тип проекта. Архив с одним README не пройдёт.
+4. **Файл сборки.** Проверяю, что он есть и не битый: `.csproj` и `pom.xml` должны парситься как XML, `package.json` — как JSON и т.д. Для C# без `.csproj` — ошибка. Для Java, C++, Go, Rust, JS — предупреждение (собрать можно и руками). Для Python не обязателен.
+5. **Точка входа.** `Main` или `Program.cs` для C#, `main` для Java/Kotlin/C/C++/Go/Rust, `main`/`start` в `package.json` для Node, `main.py` или `if __name__ == "__main__"` для Python. Для библиотек и Python отсутствие точки входа — только предупреждение.
+6. **Скобки.** Простой лексер пропускает строки и комментарии и проверяет, что все `()`, `[]`, `{}` закрыты в правильном порядке. В отчёте пишется файл и строка с ошибкой.
+7. **Кодировка UTF-8** — только предупреждение.
+8. **Есть README** — только предупреждение.
+9. **Нет мусора** (`bin/`, `obj/`, `node_modules/`, `.idea/`, `.DS_Store` и т.п.) — только предупреждение.
 
-Реально компилировать произвольный код не нужно, поэтому сервис анализа проверяет то, **без чего проект
-гарантированно не соберётся**. Проверки идут по порядку; каждая даёт `Passed`, `Warning` или `Failed`.
+Итог: если есть хотя бы один `Failed`, билд красный (`success: false`). Если ошибок нет, билд зелёный (`Passed` или `PassedWithWarnings`).
 
-| № | Проверка (`name`) | Что проверяется | Провал |
-|---|---|---|---|
-| 1 | `file_not_empty` | Файл не 0 байт. | Пустой файл — дальше не проверяем. |
-| 2 | `file_format` | Формат по **сигнатуре** (magic bytes), а не по расширению: zip-архив или одиночный текстовый исходник. Zip открывается, нет повреждений, нет путей с `..` и абсолютных путей (zip-slip), не больше 5000 файлов и 200 МБ в распакованном виде (защита от zip-бомб). RAR/7z/tar.gz распознаются и получают подсказку «упакуйте в zip». | Повреждённый/неподдерживаемый архив, бинарный файл. |
-| 3 | `sources_present` | Есть исходники поддерживаемого языка; определяется тип проекта. | Пустой архив, «архив из одного README», только документы. |
-| 4 | `build_manifest` | Есть файл сборки и он синтаксически корректен: `.csproj` / `pom.xml` — валидный XML с правильным корнем, `package.json` — валидный JSON, `go.mod` — есть `module`, `Cargo.toml` — есть `[package]`. | C# без `.csproj`; любой битый файл сборки. Для Java/C++/Go/Rust/JS отсутствие файла сборки — предупреждение (можно собрать вручную), для Python — норма. |
-| 5 | `entry_point` | Есть точка входа: `static Main` или `Program.cs` с top-level statements (C#), `public static void main` / `fun main` (JVM), `main()` (C/C++), `func main()` (Go), `fn main()` (Rust), `main`/`start` в `package.json` или `index.js` (Node), `main.py` / `if __name__ == "__main__"` (Python). | Нет точки входа. Для библиотек (C# без `OutputType Exe`, Rust с `lib.rs`) и Python — предупреждение. |
-| 6 | `syntax_brackets` | Упрощённый лексер с учётом правил языка пропускает комментарии и строковые литералы (включая verbatim/raw-строки C#, text blocks Java, template literals JS, raw-строки Go, `'''`/`"""` Python, символьные литералы и лайфтаймы Rust) и проверяет, что `()`, `[]`, `{}` сбалансированы и правильно вложены, а строки и комментарии закрыты. В отчёте — файл, строка и что не так. | Любой дисбаланс. |
-| 7 | `encoding` | Исходники — текст в UTF-8. | Только предупреждение. |
-| 8 | `readme` | В архиве есть README. | Только предупреждение. |
-| 9 | `no_build_junk` | В архиве нет мусора: `bin/`, `obj/`, `node_modules/`, `.idea/`, `__pycache__/`, `__MACOSX/`, `.DS_Store`, `.exe`/`.dll`/`.class`... Мусор не участвует в определении типа проекта. | Только предупреждение. |
+Поддерживаются C#, Java/Kotlin, C/C++, Go, Rust, JS/TS и Python.
 
-**Итоговый статус:**
+Почему так: если проверять только размер файла, пройдут архивы с одним README, проекты без `.csproj`, код с незакрытой скобкой. Мои проверки ловят именно такие частые ошибки, работают быстро и не запускают чужой код. Минус в том, что ошибки типа опечатки в имени метода так не найти, для этого нужна настоящая сборка.
 
-- `Passed` — всё пройдено → зелёный билд (`success: true`);
-- `PassedWithWarnings` — ошибок нет, есть предупреждения → тоже зелёный билд (`success: true`);
-- `Failed` — хотя бы одна проверка провалена → красный билд (`success: false`), в `summary` — первая
-  причина.
+В папке `test-data` лежат примеры:
 
-Поддерживаемые языки: C# (.NET), Java/Kotlin, C/C++, Go, Rust, JavaScript/TypeScript, Python. Если в архиве
-файлы сборки нескольких языков (например, .NET-бэкенд и `package.json` фронтенда), тип выбирается по
-приоритету в этом порядке; если файлов сборки нет — по самому массовому языку исходников.
-
-**Почему такой алгоритм.** Проверка только размера файла пропускает самые частые реальные причины красного
-билда: в архиве только README или бинарники, нет `.csproj`, потерян `Main`, незакрытая скобка после
-неаккуратного мерджа, битый `package.json`. Все эти проверки быстрые (миллисекунды), детерминированные,
-безопасные — чужой код не исполняется, поэтому песочница не нужна — и дают студенту конкретную причину
-с файлом и строкой. Ограничение честное: семантические ошибки (неизвестный тип, опечатка в имени метода)
-эвристика не ловит — для этого нужна настоящая сборка.
-
-Тестовые файлы для всех случаев лежат в `test-data/`:
-
-| Файл | Ожидаемый итог |
+| Файл | Результат |
 |---|---|
-| `good-csharp.zip` | `Passed` |
-| `good-python.zip` | `Passed` |
-| `hello.cpp` | `PassedWithWarnings` — нет CMakeLists/Makefile |
-| `with-junk.zip` | `PassedWithWarnings` — bin/obj, `__MACOSX`, `.DS_Store`, нет README |
-| `broken-braces.zip` | `Failed` — незакрытая `{` |
-| `readme-only.zip` | `Failed` — только документация |
-| `empty.txt` | `Failed` — 0 байт |
-| `java-no-main.zip` | `Failed` — нет точки входа |
+| `good-csharp.zip` | Passed |
+| `good-python.zip` | Passed |
+| `hello.cpp` | PassedWithWarnings (нет CMakeLists/Makefile) |
+| `with-junk.zip` | PassedWithWarnings (bin/obj, .DS_Store, нет README) |
+| `broken-braces.zip` | Failed (не закрыта `{`) |
+| `readme-only.zip` | Failed (нет кода) |
+| `empty.txt` | Failed (пустой файл) |
+| `java-no-main.zip` | Failed (нет main) |
 
----
+## Где хранятся данные
 
-## Хранение данных
+- Storing: файлы в `/data/files`, база `/data/storage.db` (volume `storing-data`)
+- Analysis: база `/data/reports.db` (volume `analysis-data`). На одну сдачу один отчёт; при повторной проверке он перезаписывается, а счётчик `analysisRuns` увеличивается.
 
-| Сервис | Где | Что |
-|---|---|---|
-| Store | volume `storing-data` → `/data/files/{id}.bin` | содержимое файлов (имя на диске — GUID, исходное имя только в базе) |
-| Store | volume `storing-data` → `/data/storage.db` | таблица `files`: id, studentName, assignmentId, originalFileName, contentType, sizeBytes, sha256, storagePath, uploadedAt |
-| Analyze | volume `analysis-data` → `/data/reports.db` | таблица `build_reports`: отчёт на каждую сдачу (повторный анализ перезаписывает его и увеличивает `analysisRuns`), проверки — JSON-колонкой |
-
-Данные переживают `docker compose down` / `up`; удалить их — `docker compose down -v`.
-
----
+Данные сохраняются между перезапусками. Удалить всё можно командой `docker compose down -v`.
 
 ## Postman и Swagger
 
-- **Swagger UI gateway:** http://localhost:8000/swagger — все клиентские API с описаниями, кодами ответов
-  и схемами; файл можно загрузить прямо из браузера. Swagger есть и у внутренних сервисов (порты 5001, 5002).
-- **Postman:** `postman/VyshBuild.postman_collection.json` — импортировать в Postman. Внутри:
-  health, сдачи всех тестовых файлов (с тестами «зелёный/красный»), ошибка валидации, карточка сдачи,
-  отчёты, повторный анализ, скачивание, сводка по заданию и прямые вызовы внутренних сервисов.
-  `submissionId` и `reportId` сохраняются в переменные коллекции автоматически после первой сдачи.
-  Файлы указаны относительными путями `test-data/...`: в Postman задайте Settings → General →
-  Working directory = корень репозитория (или выберите файлы в запросах заново).
+- Swagger есть у каждого сервиса, основной — http://localhost:8000/swagger
+- Коллекция Postman: `postman/VyshBuild.postman_collection.json`. В ней все запросы, сдачи всех тестовых файлов и прямые запросы к внутренним сервисам. `submissionId` и `reportId` сохраняются в переменные после первой сдачи. Чтобы Postman нашёл файлы из `test-data`, в настройках нужно указать рабочую папку (Settings → General → Working directory) — корень репозитория.
 
----
-
-## Структура репозитория
+## Структура
 
 ```
-VyshBuild/
-├── docker-compose.yml
-├── VyshBuild.sln
-├── src/
-│   ├── ApiGateway/
-│   │   ├── Clients/            # DownstreamClientBase, клиенты к Store и Analyze
-│   │   ├── Controllers/        # submissions, assignments, reports, health
-│   │   ├── Contracts/          # DTO
-│   │   ├── Middleware/         # ошибки → понятный JSON
-│   │   └── Dockerfile
-│   ├── FileStoringService/
-│   │   ├── Controllers/        # /files
-│   │   ├── Services/           # LocalFileStorage
-│   │   ├── Data/, Entities/    # EF Core + SQLite
-│   │   └── Dockerfile
-│   └── FileAnalysisService/
-│       ├── Analysis/           # BuildAnalyzer, LanguageProfiles, BracketBalanceChecker, ...
-│       ├── Clients/            # клиент к Store
-│       ├── Controllers/        # /reports, /assignments
-│       ├── Services/           # ReportService
-│       ├── Data/, Entities/    # EF Core + SQLite
-│       └── Dockerfile
-├── postman/VyshBuild.postman_collection.json
-├── test-data/                  # примеры сдач для проверки алгоритма
-└── scripts/
-    ├── demo.sh                 # демонстрация через Docker, включая падение сервисов
-    └── check.command           # автопроверка всех сценариев без Docker
+src/
+  ApiGateway/           gateway: контроллеры, клиенты к сервисам, обработка ошибок
+  FileStoringService/   хранение файлов
+  FileAnalysisService/  проверка и отчёты (сам алгоритм в Analysis/)
+postman/                коллекция Postman
+test-data/              тестовые сдачи
+scripts/                demo.sh и check.command
+docker-compose.yml
+VyshBuild.sln
 ```
